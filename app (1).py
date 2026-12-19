@@ -22,8 +22,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import webbrowser
 import zipfile
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tkinter import filedialog
 
@@ -402,6 +403,63 @@ def find_working_model(client, url, saved, messages, max_tokens=300, skip=()):
     return None, "", last or RuntimeError("Не удалось подобрать модель: сервер не вернул список моделей.")
 
 
+
+BOOTLOADER_BRANDS = {
+    "Xiaomi / Redmi / POCO": {
+        "url": "https://www.miui.com/unlock/",
+        "wait": "После подачи заявки обычно нужно ждать от нескольких часов до нескольких дней — срок показывает сайт/приложение Mi Unlock Status.",
+        "steps": [
+            "Зайдите на miui.com/unlock, войдите в Mi Account, привяжите его к телефону (Настройки → Доп. настройки → Для разработчиков → Разблокировка OEM, затем Mi Unlock Status → привязать аккаунт).",
+            "Скачайте официальное приложение Mi Unlock Tool на ПК с miui.com/unlock.",
+            "Подайте заявку на разблокировку через приложение. Если дадут срок ожидания — программа поставит напоминание на момент, когда можно будет нажать «Разблокировать» ещё раз.",
+            "В указанное время подключите телефон (режим Fastboot) и нажмите «Unlock» в Mi Unlock Tool.",
+        ],
+        "midnight_beijing": True,
+    },
+    "Samsung": {
+        "url": "https://developer.samsung.com/mobile/unlock-bootloader.html",
+        "wait": "Обычно ожидания нет, но разблокировка через OEM unlock недоступна в некоторых регионах/операторских версиях.",
+        "steps": [
+            "Настройки → Для разработчиков → включите OEM unlock и USB-отладку.",
+            "Перезагрузите в Download Mode (обычно Vol- + Vol+ при подключении к ПК).",
+            "Разблокировка стирает данные и может отключить Knox навсегда — сохраните резервную копию.",
+            "Подтвердите разблокировку на экране телефона клавишей громкости.",
+        ],
+        "midnight_beijing": False,
+    },
+    "Google Pixel": {
+        "url": "https://developers.google.com/android/images",
+        "wait": "Ожидания нет.",
+        "steps": [
+            "Настройки → Для разработчиков → включите OEM unlock и USB-отладку.",
+            "adb reboot bootloader, затем fastboot flashing unlock.",
+            "Подтвердите на экране телефона кнопками громкости и питания.",
+        ],
+        "midnight_beijing": False,
+    },
+    "Другой / не знаю бренд": {
+        "url": "https://www.google.com/search?q=как+разблокировать+загрузчик+bootloader+unlock+official",
+        "wait": "Срок ожидания зависит от производителя — уточните на его официальном сайте поддержки.",
+        "steps": [
+            "Найдите официальный сайт поддержки/разработчика вашего производителя.",
+            "Включите в разработческих настройках «OEM unlock» и USB-отладку.",
+            "Следуйте официальной инструкции производителя для разблокировки через fastboot.",
+        ],
+        "midnight_beijing": False,
+    },
+}
+
+
+def next_beijing_midnight():
+    """Следующая полночь по Пекину (UTC+8) в локальном времени этого ПК."""
+    beijing = timezone(timedelta(hours=8))
+    now_b = datetime.now(beijing)
+    target_b = (now_b + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    if now_b.hour == 0 and now_b.minute == 0:
+        target_b = now_b.replace(second=0, microsecond=0)
+    return target_b.astimezone()
+
+
 def _tool(name, desc, props=None, req=None):
     return {"type": "function", "function": {"name": name, "description": desc,
             "parameters": {"type": "object", "properties": props or {}, "required": req or []}}}
@@ -475,6 +533,98 @@ class Modal(ctk.CTkToplevel):
 
 
 # ───────────────────────────── Приложение ─────────────────────────────
+
+class BootloaderWizard(ctk.CTkToplevel):
+    """Пошаговое окно разблокировки загрузчика: бренд → шаги → чеклист → напоминание."""
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.parent = parent
+        self.title("Разблокировка загрузчика")
+        self.configure(fg_color=PANEL)
+        self.geometry("560x620")
+        self.minsize(520, 560)
+        self.transient(parent)
+        self.reminder_dt = None
+        self.reminder_url = None
+        self._build_brand_screen()
+        self.after(80, lambda: (self.grab_set(), self.focus_force()))
+
+    def _clear(self):
+        for w in self.winfo_children():
+            w.destroy()
+
+    def _header(self, title):
+        ctk.CTkLabel(self, text=title, font=ctk.CTkFont(size=17, weight="bold"), text_color=TXT,
+                     anchor="w").pack(fill="x", padx=22, pady=(20, 10))
+
+    def _build_brand_screen(self):
+        self._clear()
+        self._header("Какой у вас телефон?")
+        for brand in BOOTLOADER_BRANDS:
+            ctk.CTkButton(self, text=brand, height=40, corner_radius=10, fg_color=PANEL2, hover_color=BORDER,
+                          font=self.master.f_ui, text_color=TXT, anchor="w",
+                          command=lambda b=brand: self._build_steps_screen(b)).pack(fill="x", padx=22, pady=5)
+        ctk.CTkButton(self, text="Отмена", height=32, fg_color="transparent", hover_color=PANEL2, text_color=MUTE,
+                      command=self.destroy).pack(pady=(14, 18))
+
+    def _build_steps_screen(self, brand):
+        self._clear()
+        info = BOOTLOADER_BRANDS[brand]
+        self._header(brand)
+        box = ctk.CTkScrollableFrame(self, fg_color=PANEL2, corner_radius=12)
+        box.pack(fill="both", expand=True, padx=22, pady=(0, 10))
+        ctk.CTkLabel(box, text="⏱ Срок ожидания", font=self.master.f_bold, text_color=YEL, anchor="w").pack(fill="x", padx=12, pady=(10, 2))
+        ctk.CTkLabel(box, text=info["wait"], wraplength=460, justify="left", text_color=TXT, anchor="w",
+                     font=self.master.f_ui).pack(fill="x", padx=12, pady=(0, 10))
+        ctk.CTkLabel(box, text="📋 Шаги (официальный способ)", font=self.master.f_bold, text_color=ACC, anchor="w").pack(fill="x", padx=12, pady=(4, 2))
+        for i, step in enumerate(info["steps"], 1):
+            ctk.CTkLabel(box, text="%d. %s" % (i, step), wraplength=460, justify="left", text_color=TXT, anchor="w",
+                         font=self.master.f_ui).pack(fill="x", padx=12, pady=4)
+        ctk.CTkLabel(box, text="⚠ Перед разблокировкой", font=self.master.f_bold, text_color=RED, anchor="w").pack(fill="x", padx=12, pady=(10, 2))
+        for chk in ("Сделайте резервную копию — разблокировка СОТРЁТ все данные на телефоне.",
+                   "Зарядите телефон минимум до 50%.",
+                   "Основной телефон разблокировать не советуется."):
+            ctk.CTkLabel(box, text="• " + chk, wraplength=460, justify="left", text_color=TXT, anchor="w",
+                         font=self.master.f_small).pack(fill="x", padx=12, pady=2)
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.pack(fill="x", padx=22, pady=(0, 10))
+        ctk.CTkButton(row, text="🌐 Открыть официальный сайт", height=36, corner_radius=10, fg_color=ACC_D,
+                      hover_color=ACC, font=self.master.f_bold,
+                      command=lambda: webbrowser.open(info["url"])).pack(fill="x")
+        if info.get("midnight_beijing"):
+            when = next_beijing_midnight()
+            ctk.CTkButton(self, text="⏰ Поставить напоминание на 00:00 по Пекину (%s по вашему времени)" %
+                         when.strftime("%d.%m %H:%M"), height=40, corner_radius=10, fg_color=PANEL2,
+                         hover_color=BORDER, font=self.master.f_ui, text_color=TXT, wraplength=500,
+                         command=lambda: self._set_reminder(when, info["url"])).pack(fill="x", padx=22, pady=(0, 6))
+        btnrow = ctk.CTkFrame(self, fg_color="transparent")
+        btnrow.pack(fill="x", padx=22, pady=(0, 18))
+        ctk.CTkButton(btnrow, text="Назад", width=90, height=32, fg_color=PANEL2, hover_color=BORDER,
+                      command=self._build_brand_screen).pack(side="left")
+        ctk.CTkButton(btnrow, text="Закрыть", width=90, height=32, fg_color="transparent", hover_color=PANEL2,
+                      text_color=MUTE, command=self.destroy).pack(side="right")
+
+    def _set_reminder(self, when, url):
+        self.reminder_dt, self.reminder_url = when, url
+        delay_ms = max(1000, int((when - datetime.now().astimezone()).total_seconds() * 1000))
+        self.parent.after(delay_ms, lambda: self._fire(url))
+        self.parent.add_msg("sys", "Напоминание поставлено на %s — в этот момент сам открою нужный сайт." %
+                            when.strftime("%d.%m.%Y %H:%M"))
+        log_action("Напоминание о разблокировке загрузчика на %s" % when.isoformat())
+        self.destroy()
+
+    def _fire(self, url):
+        try:
+            self.parent.deiconify()
+            self.parent.lift()
+        except Exception:
+            pass
+        Modal(self.parent, "Пора!", "Наступило время, когда можно подавать заявку/нажимать разблокировку. "
+             "Сейчас открою официальный сайт — дальше действуйте по шагам.", "Ок", "Закрыть").show()
+        webbrowser.open(url)
+        self.parent.add_msg("sys", "⏰ Время пришло — открыл официальный сайт для разблокировки.")
+
+
 class App(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -660,6 +810,7 @@ class App(ctk.CTk):
             b.pack(fill="x", padx=14, pady=3)
             return b
         sbtn("🔍  Диагностика телефона", self.do_diag)
+        sbtn("🔓  Разблокировать загрузчик", self.open_bootloader_wizard)
         sbtn("⬇  Скачать platform-tools", lambda: self._install_worker_start("pt"))
         self.btn_drv = sbtn("🧩  Драйвер USB (Windows)", lambda: self._install_worker_start("drv"))
         if not IS_WIN:
@@ -861,6 +1012,10 @@ class App(ctk.CTk):
                 self.fl_bar.pack_forget()
                 self.fl_stop_btn.pack_forget()
                 self.fl_state.configure(text="")
+        elif k == "ask_bootloader":
+            if self.confirm("Разблокировать загрузчик?", "ИИ упомянул разблокировку загрузчика. Открыть пошаговый "
+                            "мастер (официальный способ, с напоминанием на нужное время)?", danger=False):
+                BootloaderWizard(self)
         elif k == "setup_ok":
             self.client = it[1]
             self.cfg["model"] = it[3]
@@ -883,6 +1038,9 @@ class App(ctk.CTk):
             time.sleep(4)
 
     # ── кнопки сайдбара ──
+    def open_bootloader_wizard(self):
+        BootloaderWizard(self)
+
     def do_diag(self):
         if self.busy:
             return
@@ -1255,6 +1413,9 @@ class App(ctk.CTk):
                 self.history.append(entry)
                 if content:
                     self.ui("msg", "ai", content)
+                    if re.search(r"загрузчик|bootloader", content, re.I) and not getattr(self, "_boot_offered", False):
+                        self._boot_offered = True
+                        self.ui("ask_bootloader")
                 if calls:
                     for c in calls:
                         if self.stop:
